@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
 
     // ── Root layout: flex column ──────────────────────────────────────
     auto root_col = std::make_shared<FlexColumn>();
-    root_col->setFixedSize(750, 520);
+    root_col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
 
     // ══ TOP INFO BAR ══════════════════════════════════════════════════
     auto top_bar = std::make_shared<FlexRow>();
@@ -277,6 +277,7 @@ int main(int argc, char** argv) {
 
     // ══ ENTRY LIST ════════════════════════════════════════════════════
     auto list_column = std::make_shared<FlexColumn>();
+    list_column->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     list_column->setGap(1);
     list_column->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
     *list_col = list_column;
