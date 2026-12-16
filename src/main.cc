@@ -1,487 +1,456 @@
-// Archive.xapp — Archive manager for FreeBSD-X
+// Archive — looks into an archive, takes things out of it, and makes one.
 //
-// Layout:
-//   Top bar:    archive name + entry/size summary + Extract Here | Extract To… | New Archive
-//   Main area:  scrollable entry list (type icon, path, size)
-//   Status bar: operation result / progress message
-//
-// Features:
-//   • Opens ZIP, tar, tar.gz, tar.bz2, tar.xz, tgz, txz — any format libarchive supports
-//   • Extract Here: extracts to the archive's parent directory
-//   • Extract To…: user picks destination via FileChooser portal
-//   • New Archive: user picks a source path → creates <name>.tar.gz alongside it
-//   • Drag-and-drop: drop a .zip/.tar.gz/… onto the window to open it
-//   • OperationDone broadcast refreshes status bar and re-lists if archive changed
-//   • MIME handler: application/zip, application/x-tar, application/x-gzip,
-//                   application/x-bzip2, application/x-xz
+// The app never reads an archive itself: the desktop does that for it (xkit/files_client.h),
+// in a program of its own that can reach nothing else, and puts files in place under the
+// same rules as Files: nothing half done, nothing replaced without asking, Undo.
 
-#include "xkit/widget.h"
+#include "browse.h"
 #include "xkit/application.h"
-#include "xkit/xbus_client.h"
+#include "xkit/dialog.h"
+#include "xkit/element.h"
 #include "xkit/file_dialog.h"
-#include "shared/protocol.h"
+#include "xkit/files_client.h"
+#include "xkit/list_view.h"
+#include "xkit/menu.h"
+#include "xkit/overlay.h"
+#include "xkit/theme.h"
+#include "xkit/widget.h"
+#include "xkit/xbus_client.h"
+#include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
-#include <cstring>
-#include <cstdlib>
-#include <functional>
-#include <algorithm>
-#include <sstream>
-#include <limits>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
+using namespace archive_app;
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+namespace {
 
-static std::string basename(const std::string& path) {
-    auto p = path.rfind('/');
-    return (p == std::string::npos) ? path : path.substr(p + 1);
+using Widgets = std::vector<std::shared_ptr<Widget>>;
+constexpr Color kDim{0.6f, 0.62f, 0.68f, 1.0f}, kBar{0.1f, 0.12f, 0.18f, 1.0f}, kBlue{0.12f, 0.17f, 0.27f, 1.0f};
+
+std::string things(size_t n) { return std::to_string(n) + (n == 1 ? " file" : " files"); }
+std::string shorter(const std::string& s) {
+    if (s.size() <= 60) return s;
+    size_t n = 57;
+    while (n && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n) + "…";
 }
 
-static std::string dirname(const std::string& path) {
-    auto p = path.rfind('/');
-    return (p == std::string::npos || p == 0) ? "/" : path.substr(0, p);
-}
+class Archive {
+public:
+    std::shared_ptr<Widget> build() {
+        title_ = label("No archive is open", 14.0f, {0.9f, 0.92f, 0.96f, 1.0f});
+        up_ = button("↑  Up", [this] { up(); });
+        auto header = row({});
+        const Widgets in_header{up_, title_, gap(), button("Open…", [this] { pick(); }), button("New Archive…", [this] { make(); })};
+        header->setBackgroundColor(kBar);
 
-static bool isArchiveExt(const std::string& path) {
-    static const char* exts[] = {
-        ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2",
-        ".tar.xz", ".txz", ".tar.zst", ".tar.lz4", nullptr
-    };
-    std::string lower = path;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    for (int i = 0; exts[i]; ++i)
-        if (lower.size() >= std::strlen(exts[i]) &&
-            lower.compare(lower.size() - std::strlen(exts[i]),
-                          std::strlen(exts[i]), exts[i]) == 0)
+        list_ = std::make_shared<ListViewWidget>();
+        list_->setAccessibilityLabel("What's in the archive");
+        list_->setOnOpen([this](size_t i) {
+            if (i >= shown_.size()) return;
+            if (shown_[i].folder()) go(shown_[i].path);
+            else list_->pick(i, !list_->picked(i));
+        });
+        list_->setOnMenu([this](size_t i, float x, float y) { menu(i, x, y); });
+        list_->setOnPicked([this] { showBar(); });
+        none_ = label("Open an archive, or drop one here. “New Archive” packs a file or a folder.", 14.0f, kDim);
+        auto none = std::make_shared<FlexColumn>(Widgets{none_});
+        none->setPadding(24);
+        none_box_ = none;
+
+        bar_ = row({});
+        bar_->setBackgroundColor(kBlue);
+        job_text_ = label("", 13.0f, {0.85f, 0.85f, 0.85f, 1.0f});
+        job_bar_ = std::make_shared<ProgressBarWidget>(0.0f);
+        job_bar_->setFixedSize(220, 6);
+        job_row_ = row({job_text_, gap(), job_bar_, button("Cancel", [this] { cancel(); })});
+        job_row_->setBackgroundColor(kBlue);
+        status_ = label("", 12.0f, kDim);
+        undo_ = button("Undo", [this] { if (!busy()) run(FilesVerb::Undo, {}); });
+        auto footer = std::make_shared<FlexRow>(Widgets{status_, gap(), undo_});
+        footer->setPadding(8);
+        footer->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        footer->setBackgroundColor({0.07f, 0.07f, 0.1f, 1.0f});
+        undo_->setVisibility(false);
+        job_row_->setVisibility(false);
+
+        auto scroll = std::make_shared<ScrollViewWidget>(list_);
+        scroll->setFlexGrow(1.0f);
+        auto root = std::make_shared<FlexColumn>();
+        root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        root->setBackgroundColor({0.08f, 0.1f, 0.14f, 1.0f});
+        lay_out_ = [this, r = std::weak_ptr(root), header, in_header, scroll, footer] {
+            const auto all = r.lock();
+            if (!all) return;
+            all->clearChildren();
+            header->clearChildren();
+            for (const auto& w : in_header) if (w->isVisible()) header->addChild(w);
+            for (const std::shared_ptr<Widget>& w : Widgets{header, none_box_, scroll, bar_, job_row_, footer})
+                if (w->isVisible()) all->addChild(w);
+            XApplication::requestFrame();
+        };
+        refresh();
+        return root;
+    }
+
+    void start(XBusClient& bus, const std::string& path) {
+        XApplication::setTitle("Archive");
+        bus.OnBroadcast([this](const XBusMessage& m) {
+            if (XFileDialog::handleBroadcast(m)) return;
+            if (std::strncmp(m.service_name_, "com.freebsdx.Files", sizeof(m.service_name_)) != 0 ||
+                m.opcode_ != static_cast<uint32_t>(FilesOpcode::Event)) return;
+            FilesEvent e{};
+            std::memcpy(&e, m.payload_, sizeof(e));
+            e.text_[sizeof(e.text_) - 1] = '\0';
+            event(e);
+        });
+        XApplication::setOnDrop("text/uri-list", [this](float, float, const std::string& s) {
+            std::string p = s.substr(0, s.find_first_of("\r\n"));
+            if (p.starts_with("file://")) p = p.substr(7);
+            if (p.empty() || busy()) return;
+            if (files::isArchive(p)) open(p);
+            else say("That isn't an archive. “New Archive” packs a file or a folder.");
+        });
+        XApplication::setOnShortcut([this](const InputMessage& e) { return key(e); });
+        if (!path.empty()) open(path);
+    }
+
+    void closing() {
+        if (!job_) { XApplication::closeWindow(); return; }
+        Dialog::confirm("Stop and close?", "What's being done isn't finished, and nothing of it will be there.", "Stop and Close", [] { XApplication::closeWindow(); });
+    }
+
+private:
+    static std::shared_ptr<TextWidget> label(std::string s, float size, Color c) {
+        auto t = std::make_shared<TextWidget>(std::move(s), size);
+        t->setColor(c);
+        return t;
+    }
+    static std::shared_ptr<ButtonWidget> button(const std::string& s, std::function<void()> f) {
+        auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(s, 14.0f), std::move(f));
+        b->setPadding(8);
+        return b;
+    }
+    static std::shared_ptr<Widget> gap() { return std::make_shared<Spacer>(1, 1, /*flexible=*/true); }
+    static std::shared_ptr<FlexRow> row(Widgets in) {
+        auto r = std::make_shared<FlexRow>(std::move(in));
+        r->setPadding(12);
+        r->setGap(8);
+        r->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        return r;
+    }
+    void say(const std::string& s) { status_->setText(s); XApplication::requestFrame(); }
+    [[nodiscard]] bool busy() {
+        if (!job_ && !starting_) return false;
+        say("Wait until what's being done is finished.");
+        return true;
+    }
+    [[nodiscard]] std::string name() const { return files::shown(lastOf(path_)); }
+    [[nodiscard]] std::string folderOf() const { const std::string p = parentOf(path_); return p.empty() ? "/" : p; }
+
+    // ── The archive ──────────────────────────────────────────────────────────
+
+    void open(const std::string& path, const std::string& password = {}) {
+        say("Opening…");
+        const uint32_t n = ++asked_;
+        files::call(FilesOpcode::ArchiveList, {path, password}, [this, n, path, password](files::Reply r) {
+            if (n != asked_) return;
+            if (r.error == ENEEDAUTH || r.error == EAUTH) {
+                ask(files::shown(lastOf(path)), r.error == EAUTH, [this, path](const std::string& p) { open(path, p); });
+                return;
+            }
+            if (r.error) {
+                say("“" + shorter(files::shown(lastOf(path))) + "” can't be opened. " + r.text);
+                return;
+            }
+            path_ = path;
+            password_ = password;
+            at_.clear();
+            all_ = files::entries(r.data);
+            const Sum s = sum(all_);
+            XApplication::setTitle("Archive — " + name());
+            summary_ = things(s.files) + "  ·  " + files::size(static_cast<uint64_t>(s.bytes)) + (s.locked ? "  ·  needs its password to be extracted" : "");
+            say(summary_);
+            refresh();
+        });
+    }
+
+    void go(const std::string& folder, const std::string& show = {}) {
+        at_ = folder;
+        refresh();
+        for (size_t i = 0; i < shown_.size(); ++i) if (shown_[i].path == show) { list_->show(i); return; }
+        list_->showTop();
+    }
+    void up() { if (!at_.empty()) go(parentOf(at_), at_); }
+
+    void refresh() {
+        shown_ = inside(all_, at_);
+        std::vector<ListRow> rows;
+        for (const auto& e : shown_) {
+            ListRow r{files::shown(e.name), e.folder() ? ListRow::Icon::Folder : ListRow::Icon::File, {}, false};
+            r.cells = {e.folder() ? "" : files::size(static_cast<uint64_t>(e.size)), files::date(e.mtime)};
+            if (e.locked) r.detail = "🔒";
+            rows.push_back(std::move(r));
+        }
+        list_->setColumns({{90.0f, true}, {150.0f, false}});
+        list_->setRows(std::move(rows));
+        if (!path_.empty()) {
+            std::string t = name();
+            for (size_t i = 0; i < at_.size();) {
+                const size_t end = std::min(at_.find('/', i), at_.size());
+                t += "  ›  " + files::shown(at_.substr(i, end - i));
+                i = end + 1;
+            }
+            title_->setText(t.size() > 90 ? "…  ›  " + files::shown(lastOf(at_.empty() ? path_ : at_)) : t);
+        }
+        up_->setVisibility(!at_.empty());
+        none_->setText(path_.empty() ? "Open an archive, or drop one here. “New Archive” packs a file or a folder." : "(empty)");
+        none_box_->setVisibility(shown_.empty());
+        showBar();
+    }
+
+    void showBar() {
+        const size_t n = list_->pickedCount();
+        bar_->clearChildren();
+        bar_->setVisibility(!path_.empty());
+        if (!path_.empty()) {
+            Widgets w{label(n ? std::to_string(n) + " selected" : "Everything in it", 14.0f, {0.85f, 0.9f, 1.0f, 1.0f}), gap()};
+            if (n) w.push_back(button("Clear", [this] { list_->pickNone(); }));
+            w.push_back(button("Extract To…", [this] { extractTo(chosen()); }));
+            auto here = button("Extract Here", [this] { extract(folderOf(), chosen()); });
+            here->setColor(ThemeManager::getInstance().getCurrentTheme().accent);
+            w.push_back(here);
+            for (const auto& c : w) bar_->addChild(c);
+        }
+        if (lay_out_) lay_out_();
+    }
+    // What's picked; nothing is all of it.
+    [[nodiscard]] std::vector<std::string> chosen() const {
+        std::vector<std::string> out;
+        for (const size_t i : list_->pickedRows()) if (i < shown_.size()) out.push_back(shown_[i].path);
+        return out;
+    }
+
+    void menu(size_t i, float x, float y) {
+        if (i >= shown_.size()) return;
+        std::vector<std::string> what = list_->picked(i) ? chosen() : std::vector<std::string>{shown_[i].path};
+        const std::string those = what.size() == 1 ? "" : " " + std::to_string(what.size()) + " Items";
+        std::vector<MenuItem> m;
+        if (shown_[i].folder() && what.size() == 1) m.push_back({"Open", [this, p = shown_[i].path] { go(p); }});
+        if (!list_->picked(i)) m.push_back({"Select", [this, i] { list_->pick(i, true); }});
+        m.push_back({"Extract" + those + " Here", [this, what] { extract(folderOf(), what); }});
+        m.push_back({"Extract" + those + " To…", [this, what] { extractTo(what); }});
+        Menu::showAt(x, y, std::move(m));
+    }
+
+    // ── Out of it, and into a new one ────────────────────────────────────────
+
+    void extractTo(std::vector<std::string> what) {
+        if (busy()) return;
+        XFileDialog::openFile(*XApplication::getBus(), "Extract To…", kPickFolder,
+                              [this, what = std::move(what)](const std::string& to) { if (!to.empty()) extract(to, what); });
+    }
+    void extract(const std::string& to, const std::vector<std::string>& what) {
+        if (path_.empty() || busy()) return;
+        to_ = to;
+        what_ = what;
+        std::vector<std::string> with{path_, to, password_};
+        with.insert(with.end(), what.begin(), what.end());
+        run(FilesVerb::Unpack, with);
+    }
+    void pick() {
+        if (busy()) return;
+        XFileDialog::openFile(*XApplication::getBus(), "Open Archive", "*/*", [this](const std::string& p) { if (!p.empty()) open(p); });
+    }
+    void make() {
+        if (busy()) return;
+        XFileDialog::openFile(*XApplication::getBus(), "Select a file or folder to pack", kPickAny, [this](const std::string& p) {
+            if (p.empty() || p == "/" || busy()) return;
+            std::string base = lastOf(p);
+            made_ = parentOf(p) + "/" + base + ".zip";
+            run(FilesVerb::Pack, {made_, p});
+        });
+    }
+
+    // ── A job ────────────────────────────────────────────────────────────────
+
+    [[nodiscard]] const char* doing() const { return verb_ == FilesVerb::Pack ? "Packing" : verb_ == FilesVerb::Undo ? "Undoing" : "Extracting"; }
+    void run(FilesVerb verb, const std::vector<std::string>& with) {
+        starting_ = true;
+        verb_ = verb;
+        files::call(FilesOpcode::Start, FilesJob{verb}, with, [this](files::Reply r) {
+            starting_ = false;
+            if (r.error) { say(r.text); return; }
+            job_ = r.job;
+            since_ = std::chrono::steady_clock::now();
+            say(std::string(doing()) + "…");
+        });
+    }
+    void cancel() {
+        if (!job_) return;
+        files::call(FilesOpcode::Cancel, FilesAnswer{job_, 0, 0}, {}, nullptr);
+        job_text_->setText("Stopping…");
+        dropCard();
+    }
+    void event(const FilesEvent& e) {
+        if (e.job_ != job_) return;
+        switch (e.kind_) {
+            case FilesEventKind::Progress:
+                if (!job_row_->isVisible() && std::chrono::steady_clock::now() - since_ > std::chrono::milliseconds(300)) {
+                    job_row_->setVisibility(true);
+                    if (lay_out_) lay_out_();
+                }
+                job_text_->setText(std::string(doing()) + " “" + shorter(files::shown(e.text_)) + "”");
+                job_bar_->setValue(e.total_ ? static_cast<float>(static_cast<double>(e.bytes_) / static_cast<double>(e.total_)) : 0.0f);
+                break;
+            case FilesEventKind::Question: question(e); break;
+            case FilesEventKind::Done:
+                job_ = 0;
+                dropCard();
+                job_row_->setVisibility(false);
+                undo_->setVisibility(e.folder_ != 0);
+                if (lay_out_) lay_out_();
+                if (verb_ == FilesVerb::Unpack && (e.error_ == ENEEDAUTH || e.error_ == EAUTH)) {
+                    say(summary_);
+                    ask(name(), e.error_ == EAUTH, [this](const std::string& p) { password_ = p; extract(to_, what_); });
+                    break;
+                }
+                say(e.text_);
+                if (verb_ == FilesVerb::Unpack) list_->pickNone();
+                if (e.failed_) Dialog::alert(verb_ == FilesVerb::Undo ? "Not everything could be undone" : "Not everything could be done", e.text_);
+                break;
+        }
+        XApplication::requestFrame();
+    }
+
+    // ── Cards over the window ────────────────────────────────────────────────
+
+    void card(Widgets in, std::function<void()> esc) {
+        dropCard();
+        auto c = std::make_shared<FlexColumn>(std::move(in));
+        c->setGap(12);
+        c->setPadding(20);
+        c->setBackgroundColor(ThemeManager::getInstance().getCurrentTheme().surface);
+        c->setBorderRadius(12);
+        c->setFixedSize(460.0f * textScale(), 0);
+        c->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        OverlaySpec spec;
+        spec.content = c;
+        spec.centered = true;
+        spec.modal = true;
+        esc_ = std::move(esc);
+        card_ = OverlayManager::instance().show(std::move(spec));
+        XApplication::requestFrame();
+    }
+    void dropCard() {
+        esc_ = nullptr;
+        if (card_) OverlayManager::instance().dismiss(std::exchange(card_, 0));
+        XApplication::requestFrame();
+    }
+    static std::shared_ptr<Widget> buttons(Widgets in) {
+        auto r = std::make_shared<FlexRow>(std::move(in));
+        r->setGap(8);
+        r->setMainAxisAlignment(MainAxisAlignment::End);
+        return r;
+    }
+    void ask(const std::string& what, bool again, std::function<void(const std::string&)> then) {
+        auto field = std::make_shared<TextInputWidget>();
+        field->setPasswordMode(true);
+        field->setPadding(8);
+        field->setBackgroundColor({0.16f, 0.19f, 0.26f, 1.0f});
+        field->setBorderRadius(8);
+        field->setAccessibilityLabel("Password");
+        field->setFixedSize(380, 40);
+        field->setAutofocus(true);
+        auto done = [this, field, then] {
+            const std::string s = field->text();
+            if (s.empty()) return;
+            dropCard();
+            then(s);
+        };
+        field->setOnSubmit([done](const std::string&) { XApplication::post(done); });
+        auto ok = button("OK", done);
+        ok->setColor(ThemeManager::getInstance().getCurrentTheme().accent);
+        card({std::make_shared<TextWidget>(again ? "That isn't its password" : "It needs a password", 17.0f), std::make_shared<TextWidget>("“" + shorter(what) + "”", 14.0f), field,
+              buttons({button("Cancel", [this] { dropCard(); }), ok})}, [] {});
+    }
+    void question(const FilesEvent& e) {
+        auto rest = std::make_shared<CheckboxWidget>(false);
+        rest->setAccessibilityLabel("Do the same for the others");
+        auto answer = [this, rest, job = e.job_](uint32_t choice) {
+            files::call(FilesOpcode::Answer, FilesAnswer{job, choice, rest->checked() ? 1u : 0u}, {}, nullptr);
+            dropCard();
+        };
+        auto keep = button("Keep Both", [answer] { answer(2); });
+        keep->setColor(ThemeManager::getInstance().getCurrentTheme().accent);
+        Widgets in{std::make_shared<TextWidget>("That name is taken", 17.0f),
+                   std::make_shared<TextWidget>("“" + shorter(files::shown(e.text_)) + "” is there already.", 14.0f),
+                   std::make_shared<TextWidget>(e.folder_ ? "Replacing it moves the folder that's there to the Trash, with all that's in it." : "Replacing it moves the one that's there to the Trash.", 13.0f)};
+        if (what_.size() > 1 && verb_ == FilesVerb::Unpack) {
+            auto same = std::make_shared<FlexRow>(Widgets{rest, std::make_shared<TextWidget>("Do the same for the others", 13.0f)});
+            same->setGap(8);
+            same->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            in.push_back(same);
+        }
+        in.push_back(buttons({button("Stop", [answer] { answer(4); }), button("Skip", [answer] { answer(3); }), button("Replace", [answer] { answer(1); }), keep}));
+        card(std::move(in), [job = e.job_] { files::call(FilesOpcode::Answer, FilesAnswer{job, 4, 0}, {}, nullptr); });
+    }
+
+    // ── Keys ─────────────────────────────────────────────────────────────────
+
+    bool key(const InputMessage& e) {
+        if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0) return false;
+        const int k = e.value_a_;
+        auto& over = OverlayManager::instance();
+        for (const auto& o : over.overlays()) {
+            if (!o.interactive) continue;
+            if (k != 1) return false;                                          // Esc
+            if (card_) { const auto f = std::move(esc_); dropCard(); if (f) f(); }
+            else if (!over.overlays().back().modal) over.dismissTop();
             return true;
-    return false;
-}
+        }
+        const bool ctrl = e.modifiers_ & 2u, alt = e.modifiers_ & 4u;
+        if (e.modifiers_ & 8u) return false;
+        if (ctrl && k == 24) { pick(); return true; }                          // O
+        if (ctrl && k == 30) { list_->pickAll(); return true; }                // A
+        if (ctrl && k == 44) { if (undo_->isVisible() && !busy()) run(FilesVerb::Undo, {}); return true; }   // Z
+        if (ctrl) return false;
+        if ((k == 14 || (alt && k == 103)) && !at_.empty()) { up(); return true; }   // Backspace, Alt+Up
+        if (k == 1 && list_->pickedCount()) { list_->pickNone(); return true; }
+        return false;
+    }
 
-static std::string humanSize(uint32_t bytes) {
-    if (bytes == 0) return "—";
-    if (bytes < 1024)
-        return std::to_string(bytes) + " B";
-    if (bytes < 1024 * 1024)
-        return std::to_string(bytes / 1024) + " KB";
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "%.1f MB",
-                  static_cast<double>(bytes) / (1024.0 * 1024.0));
-    return buf;
-}
-
-// ── Local model ───────────────────────────────────────────────────────────────
-
-struct LocalEntry {
-    std::string path;
-    uint32_t    uncompressed_size{0};
-    bool        is_dir{false};
+    std::string path_, password_, at_, summary_, to_, made_;
+    std::vector<std::string> what_;
+    std::vector<Entry> all_, shown_;
+    uint32_t asked_ = 0, job_ = 0;
+    bool starting_ = false;
+    FilesVerb verb_{FilesVerb::Unpack};
+    std::chrono::steady_clock::time_point since_{};
+    uint64_t card_ = 0;
+    std::function<void()> esc_, lay_out_;
+    std::shared_ptr<TextWidget> title_, status_, job_text_, none_;
+    std::shared_ptr<Widget> none_box_;
+    std::shared_ptr<ListViewWidget> list_;
+    std::shared_ptr<ButtonWidget> up_, undo_;
+    std::shared_ptr<FlexRow> bar_, job_row_;
+    std::shared_ptr<ProgressBarWidget> job_bar_;
 };
 
-static LocalEntry fromArchiveEntry(const ArchiveEntry& e) {
-    LocalEntry le;
-    le.path              = e.path_;
-    le.uncompressed_size = e.uncompressed_size_;
-    le.is_dir            = e.is_dir_ != 0;
-    return le;
-}
-
-// ── App ───────────────────────────────────────────────────────────────────────
+}  // namespace
 
 int main(int argc, char** argv) {
-    // Accept --open <path> or bare positional arg
-    std::string open_path;
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) == "--open") { open_path = argv[i+1]; break; }
-    }
-    if (open_path.empty() && argc == 2 && argv[1][0] != '-')
-        open_path = argv[1];
-
-    // ── Shared state ─────────────────────────────────────────────────────────
-    auto entries      = std::make_shared<std::vector<LocalEntry>>();
-    auto archive_path = std::make_shared<std::string>(open_path);
-    auto status_msg   = std::make_shared<std::string>("");
-    auto is_loading   = std::make_shared<bool>(false);
-
-    // Widget forward references
-    auto list_col    = std::make_shared<std::shared_ptr<Widget>>();
-    auto info_lbl    = std::make_shared<std::shared_ptr<Widget>>();
-    auto status_lbl  = std::make_shared<std::shared_ptr<Widget>>();
-    auto fname_lbl   = std::make_shared<std::shared_ptr<Widget>>();
-
-    // Lambdas — forward-declared
-    auto rebuild_list = std::make_shared<std::function<void()>>();
-    auto load_page    = std::make_shared<std::function<void(uint32_t)>>();
-    auto open_archive = std::make_shared<std::function<void(const std::string&)>>();
-    auto set_status   = std::make_shared<std::function<void(const std::string&)>>();
-
-    // ── Root layout: flex column ──────────────────────────────────────
-    auto root_col = std::make_shared<FlexColumn>();
-    root_col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
-
-    // ══ TOP INFO BAR ══════════════════════════════════════════════════
-    auto top_bar = std::make_shared<FlexRow>();
-    top_bar->setFixedSize(0.0f, 52);
-    top_bar->setPadding(10);
-    top_bar->setGap(10);
-    top_bar->setBackgroundColor(Color{0.13f, 0.13f, 0.13f, 1.0f});
-    top_bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    root_col->addChild(top_bar);
-
-    // Archive icon + name
-    auto icon_lbl = std::make_shared<TextWidget>("🗜", 20.0f);
-    top_bar->addChild(icon_lbl);
-
-    auto name_col = std::make_shared<FlexColumn>();
-    name_col->setFlexGrow(1.0f);
-    name_col->setGap(2);
-    top_bar->addChild(name_col);
-
-    auto fnl = std::make_shared<TextWidget>(
-        archive_path->empty() ? "No archive open" : basename(*archive_path), 13.0f);
-    fnl->setFontWeight(600);
-    fnl->setColor(1.0f, 1.0f, 1.0f, 1.0f);
-    name_col->addChild(fnl);
-    *fname_lbl = fnl;
-
-    auto il = std::make_shared<TextWidget>(
-        archive_path->empty() ? "Drag an archive here to open" : "Loading…", 11.0f);
-    il->setColor(0.6f, 0.6f, 0.6f, 1.0f);
-    name_col->addChild(il);
-    *info_lbl = il;
-
-    // ══ TOOLBAR ═══════════════════════════════════════════════════════
-    auto toolbar = std::make_shared<FlexRow>();
-    toolbar->setFixedSize(0.0f, 38);
-    toolbar->setPadding(8);
-    toolbar->setGap(6);
-    toolbar->setBackgroundColor(Color{0.11f, 0.11f, 0.11f, 1.0f});
-    toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    root_col->addChild(toolbar);
-
-    // Extract Here
-    auto ext_here_btn = std::make_shared<ButtonWidget>("Extract Here");
-    ext_here_btn->setFixedSize(0.0f, 26);
-    ext_here_btn->setBackgroundColor(Color{0.18f, 0.48f, 0.18f, 1.0f});
-    const auto none_open = [archive_path, set_status]() {
-        if (!archive_path->empty()) return false;
-        if (*set_status) (*set_status)("Open an archive first.");
-        return true;
-    };
-    ext_here_btn->onClick([archive_path, set_status, none_open]() {
-        if (none_open()) return;
-        std::string dest = dirname(*archive_path);
-
-        ArchiveExtractRequest req{};
-        std::strncpy(req.archive_path_, archive_path->c_str(),
-                     sizeof(req.archive_path_) - 1);
-        std::strncpy(req.dest_path_, dest.c_str(),
-                     sizeof(req.dest_path_) - 1);
-
-        auto* xbus = XApplication::getBus();
-        if (!xbus) return;
-        xbus->Call("com.freebsdx.Archive",
-                   static_cast<uint32_t>(ArchiveOpcode::Extract),
-                   {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                   [set_status](const XBusMessage&) {
-                       if (*set_status) (*set_status)("Extracting…");
-                   });
-    });
-    toolbar->addChild(ext_here_btn);
-
-    // Extract To…
-    auto ext_to_btn = std::make_shared<ButtonWidget>("Extract To…");
-    ext_to_btn->setFixedSize(0.0f, 26);
-    ext_to_btn->setBackgroundColor(Color{0.22f, 0.22f, 0.22f, 1.0f});
-    ext_to_btn->onClick([archive_path, set_status, none_open]() {
-        if (none_open()) return;
-        auto* xbus = XApplication::getBus();
-        if (!xbus) return;
-        XFileDialog::openFile(*xbus, "Extract To…", kPickFolder,
-            [archive_path, set_status](const std::string& dest) {
-                if (dest.empty()) return;
-
-                ArchiveExtractRequest req{};
-                std::strncpy(req.archive_path_, archive_path->c_str(),
-                             sizeof(req.archive_path_) - 1);
-                std::strncpy(req.dest_path_, dest.c_str(),
-                             sizeof(req.dest_path_) - 1);
-
-                auto* xbus2 = XApplication::getBus();
-                if (!xbus2) return;
-                xbus2->Call("com.freebsdx.Archive",
-                            static_cast<uint32_t>(ArchiveOpcode::Extract),
-                            {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                            [set_status](const XBusMessage&) {
-                                if (*set_status) (*set_status)("Extracting…");
-                            });
-            });
-    });
-    toolbar->addChild(ext_to_btn);
-
-    // Divider
-    auto div = std::make_shared<FlexRow>();
-    div->setFixedSize(1, 22);
-    div->setBackgroundColor(Color{0.28f, 0.28f, 0.28f, 1.0f});
-    toolbar->addChild(div);
-
-    // New Archive
-    auto new_btn = std::make_shared<ButtonWidget>("New Archive…");
-    new_btn->setFixedSize(0.0f, 26);
-    new_btn->setBackgroundColor(Color{0.22f, 0.22f, 0.22f, 1.0f});
-    new_btn->onClick([set_status, open_archive]() {
-        auto* xbus = XApplication::getBus();
-        if (!xbus) return;
-        XFileDialog::openFile(*xbus, "Select a file or folder to pack", kPickAny,
-            [set_status, open_archive](const std::string& src) {
-                if (src.empty()) return;
-                std::string dir   = src.rfind('/') == std::string::npos ? "."
-                                  : src.substr(0, src.rfind('/'));
-                std::string name  = src.rfind('/') == std::string::npos ? src
-                                  : src.substr(src.rfind('/') + 1);
-                std::string apath = dir + "/" + name + ".tar.gz";
-
-                ArchiveCreateRequest req{};
-                std::strncpy(req.archive_path_, apath.c_str(),
-                             sizeof(req.archive_path_) - 1);
-                std::strncpy(req.source_path_, src.c_str(),
-                             sizeof(req.source_path_) - 1);
-
-                auto* xbus2 = XApplication::getBus();
-                if (!xbus2) return;
-                xbus2->Call("com.freebsdx.Archive",
-                            static_cast<uint32_t>(ArchiveOpcode::Create),
-                            {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                            [set_status](const XBusMessage&) {
-                                if (*set_status) (*set_status)("Creating archive…");
-                            });
-            });
-    });
-    toolbar->addChild(new_btn);
-
-    // Spacer
-    auto sp = std::make_shared<FlexRow>();
-    sp->setFlexGrow(1.0f);
-    toolbar->addChild(sp);
-
-    // Open button
-    auto open_btn = std::make_shared<ButtonWidget>("Open…");
-    open_btn->setFixedSize(0.0f, 26);
-    open_btn->setBackgroundColor(Color{0.18f, 0.38f, 0.72f, 1.0f});
-    open_btn->onClick([open_archive]() {
-        auto* xbus = XApplication::getBus();
-        if (!xbus) return;
-        XFileDialog::openFile(*xbus, "Open Archive", "*/*",
-            [open_archive](const std::string& path) {
-                if (!path.empty() && *open_archive) (*open_archive)(path);
-            });
-    });
-    toolbar->addChild(open_btn);
-
-    // ══ ENTRY LIST ════════════════════════════════════════════════════
-    auto list_column = std::make_shared<FlexColumn>();
-    list_column->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    list_column->setGap(1);
-    list_column->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
-    *list_col = list_column;
-
-    auto list_scroll = std::make_shared<ScrollViewWidget>(list_column);
-    list_scroll->setFlexGrow(1.0f);
-    root_col->addChild(list_scroll);
-
-    // ══ STATUS BAR ════════════════════════════════════════════════════
-    auto status_bar = std::make_shared<FlexRow>();
-    status_bar->setFixedSize(0.0f, 26);
-    status_bar->setPadding(8);
-    status_bar->setBackgroundColor(Color{0.11f, 0.11f, 0.11f, 1.0f});
-    status_bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    root_col->addChild(status_bar);
-
-    auto sl = std::make_shared<TextWidget>(
-        archive_path->empty() ? "Drag an archive here or click Open…" : "", 11.0f);
-    sl->setColor(0.60f, 0.60f, 0.60f, 1.0f);
-    status_bar->addChild(sl);
-    *status_lbl = sl;
-
-    // ══ SET STATUS LAMBDA ═════════════════════════════════════════════
-    *set_status = [=](const std::string& msg) {
-        auto sl = *status_lbl;
-        if (sl) std::static_pointer_cast<TextWidget>(sl)->setText(msg);
-    };
-
-    // ══ REBUILD LIST LAMBDA ═══════════════════════════════════════════
-    *rebuild_list = [=]() {
-        auto lc = std::static_pointer_cast<FlexColumn>(*list_col);
-        if (!lc) return;
-        lc->clearChildren();
-
-        if (entries->empty()) {
-            auto empty = std::make_shared<TextWidget>(
-                archive_path->empty()
-                    ? "No archive open.  Drag a .zip/.tar.gz here or click Open…"
-                    : "Archive is empty",
-                13.0f);
-            empty->setColor(0.45f, 0.45f, 0.45f, 1.0f);
-            empty->setPadding(20);
-            lc->addChild(empty);
-            return;
-        }
-
-        // Column header
-        auto hdr = std::make_shared<FlexRow>();
-        hdr->setFixedSize(0.0f, 24);
-        hdr->setPadding(8);
-        hdr->setGap(8);
-        hdr->setBackgroundColor(Color{0.15f, 0.15f, 0.15f, 1.0f});
-        lc->addChild(hdr);
-
-        auto hdr_name = std::make_shared<TextWidget>("Name", 11.0f);
-        hdr_name->setFontWeight(600);
-        hdr_name->setColor(0.65f, 0.65f, 0.65f, 1.0f);
-        hdr_name->setFlexGrow(1.0f);
-        hdr->addChild(hdr_name);
-
-        auto hdr_size = std::make_shared<TextWidget>("Size", 11.0f);
-        hdr_size->setFontWeight(600);
-        hdr_size->setColor(0.65f, 0.65f, 0.65f, 1.0f);
-        hdr_size->setFixedSize(70, 0.0f);
-        hdr->addChild(hdr_size);
-
-        // Entry rows
-        for (const auto& e : *entries) {
-            auto row = std::make_shared<FlexRow>();
-            row->setFixedSize(0.0f, 28);
-            row->setPadding(8);
-            row->setGap(8);
-            row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            row->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
-            lc->addChild(row);
-
-            // Type icon
-            auto icon = std::make_shared<TextWidget>(e.is_dir ? "📁" : "📄", 12.0f);
-            icon->setFixedSize(18, 0.0f);
-            row->addChild(icon);
-
-            // Path
-            auto name_lbl = std::make_shared<TextWidget>(e.path, 12.0f);
-            name_lbl->setColor(0.88f, 0.88f, 0.88f, 1.0f);
-            name_lbl->setFlexGrow(1.0f);
-            row->addChild(name_lbl);
-
-            // Size
-            auto size_lbl = std::make_shared<TextWidget>(
-                e.is_dir ? "—" : humanSize(e.uncompressed_size), 11.0f);
-            size_lbl->setColor(0.55f, 0.55f, 0.55f, 1.0f);
-            size_lbl->setFixedSize(70, 0.0f);
-            row->addChild(size_lbl);
-        }
-
-        // Update info label
-        uint64_t total_bytes = 0;
-        uint32_t file_count  = 0;
-        for (const auto& e : *entries) {
-            if (!e.is_dir) {
-                total_bytes += e.uncompressed_size;
-                ++file_count;
-            }
-        }
-        auto info = *info_lbl;
-        if (info) {
-            std::string s = std::to_string(file_count) + " files · "
-                          + humanSize(static_cast<uint32_t>(
-                                std::min<uint64_t>(total_bytes,
-                                    std::numeric_limits<uint32_t>::max())));
-            std::static_pointer_cast<TextWidget>(info)->setText(s);
-        }
-    };
-
-    // ══ LOAD PAGE LAMBDA ══════════════════════════════════════════════
-    *load_page = [=](uint32_t page) {
-        if (archive_path->empty()) return;
-        auto* xbus = XApplication::getBus();
-        if (!xbus) return;
-
-        ArchiveListRequest req{};
-        req.page_ = page;
-        std::strncpy(req.path_, archive_path->c_str(), sizeof(req.path_) - 1);
-
-        xbus->Call("com.freebsdx.Archive",
-                   static_cast<uint32_t>(ArchiveOpcode::List),
-                   {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                   [entries, rebuild_list, load_page, set_status](const XBusMessage& resp) {
-                       if (resp.opcode_ != static_cast<uint32_t>(ArchiveOpcode::List)) {
-                           ArchiveStatusResponse sr{};
-                           std::memcpy(&sr, resp.payload_, sizeof(sr));
-                           sr.message_[sizeof(sr.message_) - 1] = '\0';
-                           if (*set_status) (*set_status)(sr.message_);
-                           return;
-                       }
-                       ArchiveListPage lp{};
-                       std::memcpy(&lp, resp.payload_, sizeof(lp));
-
-                       if (lp.count_ > 0)
-                           entries->push_back(fromArchiveEntry(lp.entry_));
-
-                       if (*rebuild_list) (*rebuild_list)();
-
-                       if (lp.has_more_) {
-                           if (*load_page) (*load_page)(lp.page_ + 1);
-                       } else if (lp.total_ > 0) {
-                           if (*set_status)
-                               (*set_status)(std::to_string(lp.total_) + " entries");
-                       }
-                   });
-    };
-
-    // ══ OPEN ARCHIVE LAMBDA ═══════════════════════════════════════════
-    *open_archive = [=](const std::string& path) {
-        *archive_path = path;
-        entries->clear();
-
-        auto fl = *fname_lbl;
-        if (fl) std::static_pointer_cast<TextWidget>(fl)->setText(basename(path));
-
-        auto info = *info_lbl;
-        if (info) std::static_pointer_cast<TextWidget>(info)->setText("Loading…");
-
-        if (*load_page) (*load_page)(0);
-    };
-
-    // ══ INITIAL LOAD + BROADCAST + DRAG-DROP (run in init callback) ═══
-    return XApplication::Run(root_col, "/tmp/freebsdx.sock", false, false,
-        [=](XBusClient& xbus) {
-            XApplication::setTitle("Archive");
-
-            // Broadcast listener
-            xbus.OnBroadcast([=](const XBusMessage& bcast) {
-                // OperationDone
-                if (std::strcmp(bcast.service_name_, "com.freebsdx.Archive") == 0 &&
-                    bcast.opcode_ == static_cast<uint32_t>(ArchiveOpcode::OperationDone)) {
-                    ArchiveStatusResponse sr{};
-                    std::memcpy(&sr, bcast.payload_, sizeof(sr));
-                    sr.message_[sizeof(sr.message_) - 1] = '\0';
-                    if (*set_status) (*set_status)(sr.message_);
-                }
-
-                // FileChooser response
-                XFileDialog::handleBroadcast(bcast);
-            });
-
-            // Drag-and-drop: archives
-            XApplication::setOnDrop("text/uri-list",
-                [open_archive](float /*x*/, float /*y*/, const std::string& uri) {
-                    std::string path = uri;
-                    if (path.starts_with("file://"))
-                        path = path.substr(7);
-                    while (!path.empty() && (path.back() == '\n' || path.back() == '\r'))
-                        path.pop_back();
-                    if (isArchiveExt(path) && *open_archive) (*open_archive)(path);
-                });
-
-            // Initial load
-            if (!archive_path->empty() && *open_archive)
-                (*open_archive)(*archive_path);
-        });
+    std::string path;
+    for (int i = 1; i + 1 < argc; ++i) if (std::strcmp(argv[i], "--open") == 0) { path = argv[i + 1]; break; }
+    if (path.empty() && argc == 2 && argv[1][0] != '-') path = argv[1];
+    ::tzset();                                              // (before the sandbox)
+    Archive app;
+    const auto root = app.build();
+    XApplication::setOnCloseRequest([&app] { app.closing(); });
+    return XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [&](XBusClient& bus) { app.start(bus, path); });
 }
