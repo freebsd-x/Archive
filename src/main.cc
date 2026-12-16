@@ -165,8 +165,13 @@ int main(int argc, char** argv) {
     auto ext_here_btn = std::make_shared<ButtonWidget>("Extract Here");
     ext_here_btn->setFixedSize(0.0f, 26);
     ext_here_btn->setBackgroundColor(Color{0.18f, 0.48f, 0.18f, 1.0f});
-    ext_here_btn->onClick([archive_path, set_status]() {
-        if (archive_path->empty()) return;
+    const auto none_open = [archive_path, set_status]() {
+        if (!archive_path->empty()) return false;
+        if (*set_status) (*set_status)("Open an archive first.");
+        return true;
+    };
+    ext_here_btn->onClick([archive_path, set_status, none_open]() {
+        if (none_open()) return;
         std::string dest = dirname(*archive_path);
 
         ArchiveExtractRequest req{};
@@ -190,11 +195,11 @@ int main(int argc, char** argv) {
     auto ext_to_btn = std::make_shared<ButtonWidget>("Extract To…");
     ext_to_btn->setFixedSize(0.0f, 26);
     ext_to_btn->setBackgroundColor(Color{0.22f, 0.22f, 0.22f, 1.0f});
-    ext_to_btn->onClick([archive_path, set_status]() {
-        if (archive_path->empty()) return;
+    ext_to_btn->onClick([archive_path, set_status, none_open]() {
+        if (none_open()) return;
         auto* xbus = XApplication::getBus();
         if (!xbus) return;
-        XFileDialog::openFile(*xbus, "Extract To…", "*/*",
+        XFileDialog::openFile(*xbus, "Extract To…", kPickFolder,
             [archive_path, set_status](const std::string& dest) {
                 if (dest.empty()) return;
 
@@ -229,7 +234,7 @@ int main(int argc, char** argv) {
     new_btn->onClick([set_status, open_archive]() {
         auto* xbus = XApplication::getBus();
         if (!xbus) return;
-        XFileDialog::openFile(*xbus, "Select source for archive", "*/*",
+        XFileDialog::openFile(*xbus, "Select a file or folder to pack", kPickAny,
             [set_status, open_archive](const std::string& src) {
                 if (src.empty()) return;
                 std::string dir   = src.rfind('/') == std::string::npos ? "."
