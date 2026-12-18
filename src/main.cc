@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "shared/icons.h"
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
@@ -44,7 +45,7 @@ class Archive {
 public:
     std::shared_ptr<Widget> build() {
         title_ = label("No archive is open", 14.0f, {0.9f, 0.92f, 0.96f, 1.0f});
-        up_ = button("↑  Up", [this] { up(); });
+        up_ = button(ICON_ARROW_UP "  Up", [this] { up(); });
         auto header = row({});
         const Widgets in_header{up_, title_, gap(), button("Open…", [this] { pick(); }), button("New Archive…", [this] { make(); })};
         header->setBackgroundColor(kBar);
@@ -194,7 +195,7 @@ private:
         for (const auto& e : shown_) {
             ListRow r{files::shown(e.name), e.folder() ? ListRow::Icon::Folder : ListRow::Icon::File, {}, false};
             r.cells = {e.folder() ? "" : files::size(static_cast<uint64_t>(e.size)), files::date(e.mtime)};
-            if (e.locked) r.detail = "🔒";
+            if (e.locked) r.detail = ICON_LOCK;
             rows.push_back(std::move(r));
         }
         list_->setColumns({{90.0f, true}, {150.0f, false}});
