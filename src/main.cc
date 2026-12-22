@@ -7,6 +7,7 @@
 #include "browse.h"
 #include "xkit/application.h"
 #include "xkit/dialog.h"
+#include "xkit/translator.h"
 #include "xkit/element.h"
 #include "xkit/file_dialog.h"
 #include "xkit/files_client.h"
@@ -33,7 +34,7 @@ namespace {
 using Widgets = std::vector<std::shared_ptr<Widget>>;
 constexpr Color kDim{0.6f, 0.62f, 0.68f, 1.0f}, kBar{0.1f, 0.12f, 0.18f, 1.0f}, kBlue{0.12f, 0.17f, 0.27f, 1.0f};
 
-std::string things(size_t n) { return std::to_string(n) + (n == 1 ? " file" : " files"); }
+std::string things(size_t n) { return fbx::xkit::trf(n == 1 ? "{0} file" : "{0} files", {std::to_string(n)}); }
 std::string shorter(const std::string& s) {
     if (s.size() <= 60) return s;
     size_t n = 57;
@@ -45,13 +46,13 @@ class Archive {
 public:
     std::shared_ptr<Widget> build() {
         title_ = label("No archive is open", 14.0f, {0.9f, 0.92f, 0.96f, 1.0f});
-        up_ = button(ICON_ARROW_UP "  Up", [this] { up(); });
+        up_ = button(ICON_ARROW_UP "  " + fbx::xkit::tr("Up"), [this] { up(); });
         auto header = row({});
         const Widgets in_header{up_, title_, gap(), button("Open…", [this] { pick(); }), button("New Archive…", [this] { make(); })};
         header->setBackgroundColor(kBar);
 
         list_ = std::make_shared<ListViewWidget>();
-        list_->setAccessibilityLabel("What's in the archive");
+        list_->setAccessibilityLabel(fbx::xkit::tr("What's in the archive"));
         list_->setOnOpen([this](size_t i) {
             if (i >= shown_.size()) return;
             if (shown_[i].folder()) go(shown_[i].path);
@@ -100,7 +101,7 @@ public:
     }
 
     void start(XBusClient& bus, const std::string& path) {
-        XApplication::setTitle("Archive");
+        XApplication::setTitle(fbx::xkit::tr("Archive"));
         bus.OnBroadcast([this](const XBusMessage& m) {
             if (XFileDialog::handleBroadcast(m)) return;
             if (std::strncmp(m.service_name_, "com.freebsdx.Files", sizeof(m.service_name_)) != 0 ||
@@ -128,12 +129,12 @@ public:
 
 private:
     static std::shared_ptr<TextWidget> label(std::string s, float size, Color c) {
-        auto t = std::make_shared<TextWidget>(std::move(s), size);
+        auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size);
         t->setColor(c);
         return t;
     }
     static std::shared_ptr<ButtonWidget> button(const std::string& s, std::function<void()> f) {
-        auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(s, 14.0f), std::move(f));
+        auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr(s), 14.0f), std::move(f));
         b->setPadding(8);
         return b;
     }
@@ -145,7 +146,7 @@ private:
         r->setCrossAxisAlignment(CrossAxisAlignment::Center);
         return r;
     }
-    void say(const std::string& s) { status_->setText(s); XApplication::requestFrame(); }
+    void say(const std::string& s) { status_->setText(fbx::xkit::tr(s)); XApplication::requestFrame(); }
     [[nodiscard]] bool busy() {
         if (!job_ && !starting_) return false;
         say("Wait until what's being done is finished.");
@@ -166,7 +167,7 @@ private:
                 return;
             }
             if (r.error) {
-                say("“" + shorter(files::shown(lastOf(path))) + "” can't be opened. " + r.text);
+                say(fbx::xkit::trf("“{0}” can't be opened. {1}", {shorter(files::shown(lastOf(path))), fbx::xkit::tr(r.text)}));
                 return;
             }
             path_ = path;
@@ -174,8 +175,8 @@ private:
             at_.clear();
             all_ = files::entries(r.data);
             const Sum s = sum(all_);
-            XApplication::setTitle("Archive — " + name());
-            summary_ = things(s.files) + "  ·  " + files::size(static_cast<uint64_t>(s.bytes)) + (s.locked ? "  ·  needs its password to be extracted" : "");
+            XApplication::setTitle(fbx::xkit::tr("Archive") + " — " + name());
+            summary_ = things(s.files) + "  ·  " + files::size(static_cast<uint64_t>(s.bytes)) + (s.locked ? "  ·  " + fbx::xkit::tr("needs its password to be extracted") : "");
             say(summary_);
             refresh();
         });
@@ -210,7 +211,7 @@ private:
             title_->setText(t.size() > 90 ? "…  ›  " + files::shown(lastOf(at_.empty() ? path_ : at_)) : t);
         }
         up_->setVisibility(!at_.empty());
-        none_->setText(path_.empty() ? "Open an archive, or drop one here. “New Archive” packs a file or a folder." : "(empty)");
+        none_->setText(fbx::xkit::tr(path_.empty() ? "Open an archive, or drop one here. “New Archive” packs a file or a folder." : "(empty)"));
         none_box_->setVisibility(shown_.empty());
         showBar();
     }
@@ -220,7 +221,7 @@ private:
         bar_->clearChildren();
         bar_->setVisibility(!path_.empty());
         if (!path_.empty()) {
-            Widgets w{label(n ? std::to_string(n) + " selected" : "Everything in it", 14.0f, {0.85f, 0.9f, 1.0f, 1.0f}), gap()};
+            Widgets w{label(n ? fbx::xkit::trf("{0} selected", {std::to_string(n)}) : "Everything in it", 14.0f, {0.85f, 0.9f, 1.0f, 1.0f}), gap()};
             if (n) w.push_back(button("Clear", [this] { list_->pickNone(); }));
             w.push_back(button("Extract To…", [this] { extractTo(chosen()); }));
             auto here = button("Extract Here", [this] { extract(folderOf(), chosen()); });
@@ -240,12 +241,13 @@ private:
     void menu(size_t i, float x, float y) {
         if (i >= shown_.size()) return;
         std::vector<std::string> what = list_->picked(i) ? chosen() : std::vector<std::string>{shown_[i].path};
-        const std::string those = what.size() == 1 ? "" : " " + std::to_string(what.size()) + " Items";
+        const std::string count = std::to_string(what.size());
+        const bool one = what.size() == 1;
         std::vector<MenuItem> m;
         if (shown_[i].folder() && what.size() == 1) m.push_back({"Open", [this, p = shown_[i].path] { go(p); }});
         if (!list_->picked(i)) m.push_back({"Select", [this, i] { list_->pick(i, true); }});
-        m.push_back({"Extract" + those + " Here", [this, what] { extract(folderOf(), what); }});
-        m.push_back({"Extract" + those + " To…", [this, what] { extractTo(what); }});
+        m.push_back({one ? fbx::xkit::tr("Extract Here") : fbx::xkit::trf("Extract {0} Items Here", {count}), [this, what] { extract(folderOf(), what); }});
+        m.push_back({one ? fbx::xkit::tr("Extract To…") : fbx::xkit::trf("Extract {0} Items To…", {count}), [this, what] { extractTo(what); }});
         Menu::showAt(x, y, std::move(m));
     }
 
@@ -253,7 +255,7 @@ private:
 
     void extractTo(std::vector<std::string> what) {
         if (busy()) return;
-        XFileDialog::openFile(*XApplication::getBus(), "Extract To…", kPickFolder,
+        XFileDialog::openFile(*XApplication::getBus(), fbx::xkit::tr("Extract To…"), kPickFolder,
                               [this, what = std::move(what)](const std::string& to) { if (!to.empty()) extract(to, what); });
     }
     void extract(const std::string& to, const std::vector<std::string>& what) {
@@ -266,11 +268,11 @@ private:
     }
     void pick() {
         if (busy()) return;
-        XFileDialog::openFile(*XApplication::getBus(), "Open Archive", "*/*", [this](const std::string& p) { if (!p.empty()) open(p); });
+        XFileDialog::openFile(*XApplication::getBus(), fbx::xkit::tr("Open Archive"), "*/*", [this](const std::string& p) { if (!p.empty()) open(p); });
     }
     void make() {
         if (busy()) return;
-        XFileDialog::openFile(*XApplication::getBus(), "Select a file or folder to pack", kPickAny, [this](const std::string& p) {
+        XFileDialog::openFile(*XApplication::getBus(), fbx::xkit::tr("Select a file or folder to pack"), kPickAny, [this](const std::string& p) {
             if (p.empty() || p == "/" || busy()) return;
             std::string base = lastOf(p);
             made_ = parentOf(p) + "/" + base + ".zip";
@@ -289,13 +291,13 @@ private:
             if (r.error) { say(r.text); return; }
             job_ = r.job;
             since_ = std::chrono::steady_clock::now();
-            say(std::string(doing()) + "…");
+            say(fbx::xkit::tr(doing()) + "…");
         });
     }
     void cancel() {
         if (!job_) return;
         files::call(FilesOpcode::Cancel, FilesAnswer{job_, 0, 0}, {}, nullptr);
-        job_text_->setText("Stopping…");
+        job_text_->setText(fbx::xkit::tr("Stopping…"));
         dropCard();
     }
     void event(const FilesEvent& e) {
@@ -306,7 +308,7 @@ private:
                     job_row_->setVisibility(true);
                     if (lay_out_) lay_out_();
                 }
-                job_text_->setText(std::string(doing()) + " “" + shorter(files::shown(e.text_)) + "”");
+                job_text_->setText(fbx::xkit::trf("{0} “{1}”", {fbx::xkit::tr(doing()), shorter(files::shown(e.text_))}));
                 job_bar_->setValue(e.total_ ? static_cast<float>(static_cast<double>(e.bytes_) / static_cast<double>(e.total_)) : 0.0f);
                 break;
             case FilesEventKind::Question: question(e); break;
@@ -365,7 +367,7 @@ private:
         field->setPadding(8);
         field->setBackgroundColor({0.16f, 0.19f, 0.26f, 1.0f});
         field->setBorderRadius(8);
-        field->setAccessibilityLabel("Password");
+        field->setAccessibilityLabel(fbx::xkit::tr("Password"));
         field->setFixedSize(380, 40);
         field->setAutofocus(true);
         auto done = [this, field, then] {
@@ -377,23 +379,23 @@ private:
         field->setOnSubmit([done](const std::string&) { XApplication::post(done); });
         auto ok = button("OK", done);
         ok->setColor(ThemeManager::getInstance().getCurrentTheme().accent);
-        card({std::make_shared<TextWidget>(again ? "That isn't its password" : "It needs a password", 17.0f), std::make_shared<TextWidget>("“" + shorter(what) + "”", 14.0f), field,
+        card({std::make_shared<TextWidget>(fbx::xkit::tr(again ? "That isn't its password" : "It needs a password"), 17.0f), std::make_shared<TextWidget>("“" + shorter(what) + "”", 14.0f), field,
               buttons({button("Cancel", [this] { dropCard(); }), ok})}, [] {});
     }
     void question(const FilesEvent& e) {
         auto rest = std::make_shared<CheckboxWidget>(false);
-        rest->setAccessibilityLabel("Do the same for the others");
+        rest->setAccessibilityLabel(fbx::xkit::tr("Do the same for the others"));
         auto answer = [this, rest, job = e.job_](uint32_t choice) {
             files::call(FilesOpcode::Answer, FilesAnswer{job, choice, rest->checked() ? 1u : 0u}, {}, nullptr);
             dropCard();
         };
         auto keep = button("Keep Both", [answer] { answer(2); });
         keep->setColor(ThemeManager::getInstance().getCurrentTheme().accent);
-        Widgets in{std::make_shared<TextWidget>("That name is taken", 17.0f),
-                   std::make_shared<TextWidget>("“" + shorter(files::shown(e.text_)) + "” is there already.", 14.0f),
-                   std::make_shared<TextWidget>(e.folder_ ? "Replacing it moves the folder that's there to the Trash, with all that's in it." : "Replacing it moves the one that's there to the Trash.", 13.0f)};
+        Widgets in{std::make_shared<TextWidget>(fbx::xkit::tr("That name is taken"), 17.0f),
+                   std::make_shared<TextWidget>(fbx::xkit::trf("“{0}” is there already.", {shorter(files::shown(e.text_))}), 14.0f),
+                   std::make_shared<TextWidget>(fbx::xkit::tr(e.folder_ ? "Replacing it moves the folder that's there to the Trash, with all that's in it." : "Replacing it moves the one that's there to the Trash."), 13.0f)};
         if (what_.size() > 1 && verb_ == FilesVerb::Unpack) {
-            auto same = std::make_shared<FlexRow>(Widgets{rest, std::make_shared<TextWidget>("Do the same for the others", 13.0f)});
+            auto same = std::make_shared<FlexRow>(Widgets{rest, std::make_shared<TextWidget>(fbx::xkit::tr("Do the same for the others"), 13.0f)});
             same->setGap(8);
             same->setCrossAxisAlignment(CrossAxisAlignment::Center);
             in.push_back(same);
