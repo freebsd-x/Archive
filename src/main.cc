@@ -34,6 +34,10 @@ namespace {
 using Widgets = std::vector<std::shared_ptr<Widget>>;
 constexpr ThemeRole kDim = ThemeRole::TextSecondary, kBar = ThemeRole::Surface, kBlue = ThemeRole::AccentSubtle;
 
+// As files::size says it, but for "bytes", which is a word in the desktop's language.
+std::string sizeText(uint64_t n) {
+    return n < 1000 ? fbx::xkit::trf(n == 1 ? "{0} byte" : "{0} bytes", {std::to_string(n)}) : files::size(n);
+}
 std::string things(size_t n) { return fbx::xkit::trf(n == 1 ? "{0} file" : "{0} files", {std::to_string(n)}); }
 std::string shorter(const std::string& s) {
     if (s.size() <= 60) return s;
@@ -177,7 +181,7 @@ private:
             all_ = files::entries(r.data);
             const Sum s = sum(all_);
             XApplication::setTitle(fbx::xkit::tr("Archive") + " — " + name());
-            summary_ = things(s.files) + "  ·  " + files::size(static_cast<uint64_t>(s.bytes)) + (s.locked ? "  ·  " + fbx::xkit::tr("needs its password to be extracted") : "");
+            summary_ = things(s.files) + "  ·  " + sizeText(static_cast<uint64_t>(s.bytes)) + (s.locked ? "  ·  " + fbx::xkit::tr("needs its password to be extracted") : "");
             say(summary_);
             refresh();
         });
@@ -196,7 +200,7 @@ private:
         std::vector<ListRow> rows;
         for (const auto& e : shown_) {
             ListRow r{files::shown(e.name), e.folder() ? ListRow::Icon::Folder : ListRow::Icon::File, {}, false};
-            r.cells = {e.folder() ? "" : files::size(static_cast<uint64_t>(e.size)), files::date(e.mtime)};
+            r.cells = {e.folder() ? "" : sizeText(static_cast<uint64_t>(e.size)), files::date(e.mtime)};
             if (e.locked) r.detail = ICON_LOCK;
             rows.push_back(std::move(r));
         }
