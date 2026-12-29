@@ -168,6 +168,7 @@ private:
         files::call(FilesOpcode::ArchiveList, {path, password}, [this, n, path, password](files::Reply r) {
             if (n != asked_) return;
             if (r.error == ENEEDAUTH || r.error == EAUTH) {
+                say(summary_);                                  // (not "Opening…" for good after Cancel)
                 ask(files::shown(lastOf(path)), r.error == EAUTH, [this, path](const std::string& p) { open(path, p); });
                 return;
             }
