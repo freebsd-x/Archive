@@ -11,6 +11,7 @@
 #include "xkit/element.h"
 #include "xkit/file_dialog.h"
 #include "xkit/files_client.h"
+#include "xkit/files_spoken.h"
 #include "xkit/list_view.h"
 #include "xkit/menu.h"
 #include "xkit/overlay.h"
@@ -38,6 +39,8 @@ constexpr ThemeRole kDim = ThemeRole::TextSecondary, kBar = ThemeRole::Surface, 
 std::string sizeText(uint64_t n) {
     return n < 1000 ? fbx::xkit::trf(n == 1 ? "{0} byte" : "{0} bytes", {std::to_string(n)}) : files::size(n);
 }
+// What the desktop says of a job, in its language.
+std::string inWords(std::string_view s) { return files::spoken(s, [](std::string_view t) { return fbx::xkit::tr(t); }); }
 std::string things(size_t n) { return fbx::xkit::trf(n == 1 ? "{0} file" : "{0} files", {std::to_string(n)}); }
 std::string shorter(const std::string& s) {
     if (s.size() <= 60) return s;
@@ -329,9 +332,9 @@ private:
                     ask(name(), e.error_ == EAUTH, [this](const std::string& p) { password_ = p; extract(to_, what_); });
                     break;
                 }
-                say(e.text_);
+                say(inWords(e.text_));
                 if (verb_ == FilesVerb::Unpack) list_->pickNone();
-                if (e.failed_) Dialog::alert(verb_ == FilesVerb::Undo ? "Not everything could be undone" : "Not everything could be done", e.text_);
+                if (e.failed_) Dialog::alert(verb_ == FilesVerb::Undo ? "Not everything could be undone" : "Not everything could be done", inWords(e.text_));
                 break;
         }
         XApplication::requestFrame();
