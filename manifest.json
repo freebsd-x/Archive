@@ -11,6 +11,6 @@
   "mime_types": [
     "application/zip",
     "application/x-tar",
-    "application/gzip"
+    "application/gzip", "application/x-7z-compressed", "application/vnd.rar", "application/x-bzip2", "application/x-xz", "application/zstd", "application/x-cpio", "application/x-iso9660-image", "application/vnd.ms-cab-compressed", "application/java-archive"
   ]
 }
